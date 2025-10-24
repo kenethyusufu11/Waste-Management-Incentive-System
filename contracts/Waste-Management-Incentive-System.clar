@@ -1,4 +1,3 @@
-(define-constant CONTRACT_OWNER tx-sender)
 (define-constant ERR_NOT_AUTHORIZED (err u100))
 (define-constant ERR_USER_NOT_FOUND (err u101))
 (define-constant ERR_INVALID_WASTE_TYPE (err u102))
@@ -8,9 +7,12 @@
 (define-constant ERR_INVALID_LOCATION (err u106))
 (define-constant ERR_REPORT_NOT_FOUND (err u107))
 (define-constant ERR_ALREADY_VERIFIED (err u108))
+(define-constant ERR_NOT_VERIFIED (err u109))
+(define-constant ERR_ALREADY_CLAIMED (err u110))
 
 (define-fungible-token waste-token)
 
+(define-data-var contract-owner (optional principal) none)
 (define-data-var total-users uint u0)
 (define-data-var total-waste-collected uint u0)
 (define-data-var next-report-id uint u1)
@@ -48,204 +50,228 @@
 )
 
 (define-map locations
-    (string-ascii 50)
-    {
-        active: bool,
-        total-reports: uint,
-    }
+  (string-ascii 50)
+  {
+    active: bool,
+    total-reports: uint
+  }
+)
+
+(define-map verifiers
+  principal
+  bool
 )
 
 (define-private (is-contract-owner)
-    (is-eq tx-sender CONTRACT_OWNER)
+  (match (var-get contract-owner)
+    owner (is-eq tx-sender owner)
+    false
+  )
 )
 
-(define-private (is-valid-waste-type (waste-type (string-ascii 20)))
-    (match (map-get? waste-types waste-type)
-        waste-info (get active waste-info)
-        false
-    )
+(define-private (is-authorized)
+  (or (is-contract-owner) (default-to false (map-get? verifiers tx-sender)))
 )
 
-(define-private (get-waste-multiplier (waste-type (string-ascii 20)))
-    (match (map-get? waste-types waste-type)
-        waste-info (get multiplier waste-info)
-        u1
-    )
+(define-private (is-valid-waste-type (w (string-ascii 20)))
+  (match (map-get? waste-types w)
+    t (get active t)
+    false
+  )
 )
 
-(define-private (calculate-reward
-        (amount uint)
-        (waste-type (string-ascii 20))
-    )
-    (let (
-            (base-reward (* amount (var-get reward-rate)))
-            (multiplier (get-waste-multiplier waste-type))
-        )
-        (* base-reward multiplier)
-    )
+(define-private (is-valid-location (loc (string-ascii 50)))
+  (match (map-get? locations loc)
+    l (get active l)
+    false
+  )
 )
 
-(define-private (update-user-stats
-        (user principal)
-        (reward uint)
+(define-private (get-waste-multiplier (w (string-ascii 20)))
+  (match (map-get? waste-types w)
+    t (get multiplier t)
+    u1
+  )
+)
+
+(define-private (calculate-reward (amount uint) (w (string-ascii 20)))
+  (let (
+    (base-reward (* amount (var-get reward-rate)))
+    (multiplier (get-waste-multiplier w))
+  )
+    (* base-reward multiplier)
+  )
+)
+
+(define-private (update-user-stats (user principal) (reward uint))
+  (let (
+    (current-data (default-to
+      {
+        registered: false,
+        total-reports: u0,
+        total-rewards: u0,
+        reputation-score: u0
+      } (map-get? users user)))
+    (new-total-reports (+ (get total-reports current-data) u1))
+    (new-total-rewards (+ (get total-rewards current-data) reward))
+    (new-reputation (+ (get reputation-score current-data) u1))
+  )
+    (map-set users user {
+      registered: true,
+      total-reports: new-total-reports,
+      total-rewards: new-total-rewards,
+      reputation-score: new-reputation
+    })
+  )
+)
+
+(define-public (init-owner)
+  (if (is-none (var-get contract-owner))
+    (begin
+      (var-set contract-owner (some tx-sender))
+      (ok true)
     )
-    (let (
-            (current-data (default-to {
-                registered: false,
-                total-reports: u0,
-                total-rewards: u0,
-                reputation-score: u0,
-            }
-                (map-get? users user)
-            ))
-            (new-total-reports (+ (get total-reports current-data) u1))
-            (new-total-rewards (+ (get total-rewards current-data) reward))
-            (new-reputation (+ (get reputation-score current-data) u1))
-        )
-        (map-set users user {
-            registered: true,
-            total-reports: new-total-reports,
-            total-rewards: new-total-rewards,
-            reputation-score: new-reputation,
-        })
-    )
+    ERR_NOT_AUTHORIZED
+  )
 )
 
 (define-public (register-user)
-    (let ((existing-user (map-get? users tx-sender)))
-        (if (is-some existing-user)
-            ERR_ALREADY_REGISTERED
+  (let ((existing (map-get? users tx-sender)))
+    (if (is-some existing)
+      ERR_ALREADY_REGISTERED
+      (begin
+        (map-set users tx-sender {
+          registered: true,
+          total-reports: u0,
+          total-rewards: u0,
+          reputation-score: u0
+        })
+        (var-set total-users (+ (var-get total-users) u1))
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-public (add-waste-type (w (string-ascii 20)) (multiplier uint))
+  (if (is-contract-owner)
+    (begin
+      (map-set waste-types w {
+        multiplier: multiplier,
+        active: true
+      })
+      (ok true)
+    )
+    ERR_NOT_AUTHORIZED
+  )
+)
+
+(define-public (add-location (loc (string-ascii 50)))
+  (if (is-contract-owner)
+    (begin
+      (map-set locations loc {
+        active: true,
+        total-reports: u0
+      })
+      (ok true)
+    )
+    ERR_NOT_AUTHORIZED
+  )
+)
+
+(define-public (set-verifier (who principal) (value bool))
+  (if (is-contract-owner)
+    (begin
+      (map-set verifiers who value)
+      (ok true)
+    )
+    ERR_NOT_AUTHORIZED
+  )
+)
+
+(define-public (report-waste-disposal (w (string-ascii 20)) (amount uint) (loc (string-ascii 50)))
+  (let (
+    (u (map-get? users tx-sender))
+    (rid (var-get next-report-id))
+    (ts burn-block-height)
+  )
+    (if (is-none u)
+      ERR_USER_NOT_FOUND
+      (if (not (is-valid-waste-type w))
+        ERR_INVALID_WASTE_TYPE
+        (if (not (is-valid-location loc))
+          ERR_INVALID_LOCATION
+          (if (is-eq amount u0)
+            ERR_INVALID_AMOUNT
             (begin
-                (map-set users tx-sender {
-                    registered: true,
-                    total-reports: u0,
-                    total-rewards: u0,
-                    reputation-score: u0,
-                })
-                (var-set total-users (+ (var-get total-users) u1))
-                (ok true)
-            )
-        )
-    )
-)
-
-(define-public (add-waste-type
-        (waste-type (string-ascii 20))
-        (multiplier uint)
-    )
-    (if (is-contract-owner)
-        (begin
-            (map-set waste-types waste-type {
-                multiplier: multiplier,
-                active: true,
-            })
-            (ok true)
-        )
-        ERR_NOT_AUTHORIZED
-    )
-)
-
-(define-public (add-location (location (string-ascii 50)))
-    (if (is-contract-owner)
-        (begin
-            (map-set locations location {
-                active: true,
-                total-reports: u0,
-            })
-            (ok true)
-        )
-        ERR_NOT_AUTHORIZED
-    )
-)
-
-(define-public (report-waste-disposal
-        (waste-type (string-ascii 20))
-        (amount uint)
-        (location (string-ascii 50))
-    )
-    (let (
-            (user-data (map-get? users tx-sender))
-            (report-id (var-get next-report-id))
-            (current-block burn-block-height)
-        )
-        (if (is-none user-data)
-            ERR_USER_NOT_FOUND
-            (if (not (is-valid-waste-type waste-type))
-                ERR_INVALID_WASTE_TYPE
-                (if (is-eq amount u0)
-                    ERR_INVALID_AMOUNT
-                    (begin
-                        (map-set waste-reports report-id {
-                            reporter: tx-sender,
-                            waste-type: waste-type,
-                            amount: amount,
-                            location: location,
-                            timestamp: current-block,
-                            verified: false,
-                            reward-claimed: false,
-                        })
-                        (var-set next-report-id (+ report-id u1))
-                        (var-set total-waste-collected
-                            (+ (var-get total-waste-collected) amount)
-                        )
-                        (ok report-id)
-                    )
+              (map-set waste-reports rid {
+                reporter: tx-sender,
+                waste-type: w,
+                amount: amount,
+                location: loc,
+                timestamp: ts,
+                verified: false,
+                reward-claimed: false
+              })
+              (var-set next-report-id (+ rid u1))
+              (var-set total-waste-collected (+ (var-get total-waste-collected) amount))
+              (let ((loc-info (map-get? locations loc)))
+                (match loc-info
+                  l (map-set locations loc (merge l { total-reports: (+ (get total-reports l) u1) }))
+                  true
                 )
+              )
+              (ok rid)
             )
+          )
         )
+      )
     )
+  )
 )
 
-(define-public (verify-report (report-id uint))
-    (if (is-contract-owner)
-        (let ((report (map-get? waste-reports report-id)))
-            (match report
-                report-data (if (get verified report-data)
-                    ERR_ALREADY_VERIFIED
-                    (let (
-                            (reward (calculate-reward (get amount report-data)
-                                (get waste-type report-data)
-                            ))
-                            (reporter (get reporter report-data))
-                        )
-                        (map-set waste-reports report-id
-                            (merge report-data { verified: true })
-                        )
-                        (try! (ft-mint? waste-token reward reporter))
-                        (update-user-stats reporter reward)
-                        (ok reward)
-                    )
-                )
-                ERR_REPORT_NOT_FOUND
-            )
+(define-public (verify-report (rid uint))
+  (if (is-authorized)
+    (let ((r (map-get? waste-reports rid)))
+      (match r
+        data (if (get verified data)
+          ERR_ALREADY_VERIFIED
+          (let (
+            (reward (calculate-reward (get amount data) (get waste-type data)))
+            (reporter (get reporter data))
+          )
+            (map-set waste-reports rid (merge data { verified: true }))
+            (try! (ft-mint? waste-token reward reporter))
+            (update-user-stats reporter reward)
+            (ok reward)
+          )
         )
+        ERR_REPORT_NOT_FOUND
+      )
+    )
+    ERR_NOT_AUTHORIZED
+  )
+)
+
+(define-public (claim-reward (rid uint))
+  (let ((r (map-get? waste-reports rid)))
+    (match r
+      data (if (not (is-eq (get reporter data) tx-sender))
         ERR_NOT_AUTHORIZED
-    )
-)
-
-(define-public (claim-reward (report-id uint))
-    (let ((report (map-get? waste-reports report-id)))
-        (match report
-            report-data (if (not (is-eq (get reporter report-data) tx-sender))
-                ERR_NOT_AUTHORIZED
-                (if (not (get verified report-data))
-                    (err u109)
-                    (if (get reward-claimed report-data)
-                        (err u110)
-                        (let ((reward (calculate-reward (get amount report-data)
-                                (get waste-type report-data)
-                            )))
-                            (map-set waste-reports report-id
-                                (merge report-data { reward-claimed: true })
-                            )
-                            (ok reward)
-                        )
-                    )
-                )
+        (if (not (get verified data))
+          ERR_NOT_VERIFIED
+          (if (get reward-claimed data)
+            ERR_ALREADY_CLAIMED
+            (let ((reward (calculate-reward (get amount data) (get waste-type data))))
+              (map-set waste-reports rid (merge data { reward-claimed: true }))
+              (ok reward)
             )
-            ERR_REPORT_NOT_FOUND
+          )
         )
+      )
+      ERR_REPORT_NOT_FOUND
     )
+  )
 )
 
 (define-public (transfer-tokens
@@ -269,44 +295,53 @@
     (map-get? users user)
 )
 
-(define-read-only (get-report-info (report-id uint))
-    (map-get? waste-reports report-id)
+(define-read-only (get-report-info (rid uint))
+  (map-get? waste-reports rid)
 )
 
-(define-read-only (get-waste-type-info (waste-type (string-ascii 20)))
-    (map-get? waste-types waste-type)
+(define-read-only (get-waste-type-info (w (string-ascii 20)))
+  (map-get? waste-types w)
 )
 
-(define-read-only (get-location-info (location (string-ascii 50)))
-    (map-get? locations location)
+(define-read-only (get-location-info (loc (string-ascii 50)))
+  (map-get? locations loc)
 )
 
 (define-read-only (get-contract-stats)
-    {
-        total-users: (var-get total-users),
-        total-waste-collected: (var-get total-waste-collected),
-        next-report-id: (var-get next-report-id),
-        reward-rate: (var-get reward-rate),
-    }
+  {
+    total-users: (var-get total-users),
+    total-waste-collected: (var-get total-waste-collected),
+    next-report-id: (var-get next-report-id),
+    reward-rate: (var-get reward-rate)
+  }
 )
 
 (define-read-only (get-token-balance (user principal))
-    (ft-get-balance waste-token user)
+  (ft-get-balance waste-token user)
 )
 
 (define-read-only (get-total-token-supply)
-    (ft-get-supply waste-token)
+  (ft-get-supply waste-token)
+)
+
+(define-read-only (get-verifier-status (user principal))
+  (default-to false (map-get? verifiers user))
+)
+
+(define-read-only (get-contract-owner)
+  (var-get contract-owner)
 )
 
 (begin
-    (try! (add-waste-type "plastic" u2))
-    (try! (add-waste-type "paper" u1))
-    (try! (add-waste-type "glass" u3))
-    (try! (add-waste-type "metal" u4))
-    (try! (add-waste-type "organic" u1))
-    (try! (add-location "park"))
-    (try! (add-location "street"))
-    (try! (add-location "beach"))
-    (try! (add-location "school"))
-    (try! (add-location "office"))
+  (try! (init-owner))
+  (try! (add-waste-type "plastic" u2))
+  (try! (add-waste-type "paper" u1))
+  (try! (add-waste-type "glass" u3))
+  (try! (add-waste-type "metal" u4))
+  (try! (add-waste-type "organic" u1))
+  (try! (add-location "park"))
+  (try! (add-location "street"))
+  (try! (add-location "beach"))
+  (try! (add-location "school"))
+  (try! (add-location "office"))
 )
