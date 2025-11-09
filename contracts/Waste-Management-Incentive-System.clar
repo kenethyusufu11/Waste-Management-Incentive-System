@@ -9,6 +9,9 @@
 (define-constant ERR_ALREADY_VERIFIED (err u108))
 (define-constant ERR_NOT_VERIFIED (err u109))
 (define-constant ERR_ALREADY_CLAIMED (err u110))
+(define-constant ERR_BADGE_NOT_FOUND (err u111))
+(define-constant ERR_BADGE_ALREADY_EARNED (err u112))
+(define-constant ERR_MILESTONE_NOT_REACHED (err u113))
 
 (define-fungible-token waste-token)
 
@@ -17,6 +20,8 @@
 (define-data-var total-waste-collected uint u0)
 (define-data-var next-report-id uint u1)
 (define-data-var reward-rate uint u10)
+(define-data-var next-badge-id uint u1)
+(define-data-var total-badges-earned uint u0)
 
 (define-map users
     principal
@@ -60,6 +65,29 @@
 (define-map verifiers
     principal
     bool
+)
+
+(define-map badges
+    uint
+    {
+        name: (string-ascii 30),
+        description: (string-ascii 100),
+        milestone-type: (string-ascii 20),
+        milestone-value: uint,
+        bonus-reward: uint,
+        active: bool,
+    }
+)
+
+(define-map user-badges
+    {
+        user: principal,
+        badge-id: uint,
+    }
+    {
+        earned: bool,
+        earned-at: uint,
+    }
 )
 
 (define-private (is-contract-owner)
@@ -129,6 +157,32 @@
             total-rewards: new-total-rewards,
             reputation-score: new-reputation,
         })
+    )
+)
+
+(define-private (check-user-milestone
+        (user principal)
+        (milestone-type (string-ascii 20))
+        (milestone-value uint)
+    )
+    (let ((u-info (default-to {
+            registered: false,
+            total-reports: u0,
+            total-rewards: u0,
+            reputation-score: u0,
+        }
+            (map-get? users user)
+        )))
+        (if (is-eq milestone-type "reports")
+            (>= (get total-reports u-info) milestone-value)
+            (if (is-eq milestone-type "rewards")
+                (>= (get total-rewards u-info) milestone-value)
+                (if (is-eq milestone-type "reputation")
+                    (>= (get reputation-score u-info) milestone-value)
+                    false
+                )
+            )
+        )
     )
 )
 
@@ -320,6 +374,85 @@
     )
 )
 
+(define-public (create-badge
+        (name (string-ascii 30))
+        (description (string-ascii 100))
+        (milestone-type (string-ascii 20))
+        (milestone-value uint)
+        (bonus-reward uint)
+    )
+    (if (is-contract-owner)
+        (let ((bid (var-get next-badge-id)))
+            (map-set badges bid {
+                name: name,
+                description: description,
+                milestone-type: milestone-type,
+                milestone-value: milestone-value,
+                bonus-reward: bonus-reward,
+                active: true,
+            })
+            (var-set next-badge-id (+ bid u1))
+            (ok bid)
+        )
+        ERR_NOT_AUTHORIZED
+    )
+)
+
+(define-public (claim-badge (badge-id uint))
+    (let (
+            (badge-info (map-get? badges badge-id))
+            (user-badge-key {
+                user: tx-sender,
+                badge-id: badge-id,
+            })
+            (already-earned (map-get? user-badges user-badge-key))
+        )
+        (match badge-info
+            badge-data (if (not (get active badge-data))
+                ERR_BADGE_NOT_FOUND
+                (if (is-some already-earned)
+                    ERR_BADGE_ALREADY_EARNED
+                    (if (check-user-milestone tx-sender
+                            (get milestone-type badge-data)
+                            (get milestone-value badge-data)
+                        )
+                        (begin
+                            (map-set user-badges user-badge-key {
+                                earned: true,
+                                earned-at: burn-block-height,
+                            })
+                            (var-set total-badges-earned
+                                (+ (var-get total-badges-earned) u1)
+                            )
+                            (try! (ft-mint? waste-token (get bonus-reward badge-data)
+                                tx-sender
+                            ))
+                            (ok (get bonus-reward badge-data))
+                        )
+                        ERR_MILESTONE_NOT_REACHED
+                    )
+                )
+            )
+            ERR_BADGE_NOT_FOUND
+        )
+    )
+)
+
+(define-public (deactivate-badge (badge-id uint))
+    (if (is-contract-owner)
+        (let ((badge-info (map-get? badges badge-id)))
+            (match badge-info
+                badge-data (begin
+                    (map-set badges badge-id (merge badge-data { active: false }))
+                    (ok true)
+                )
+                ERR_BADGE_NOT_FOUND
+            )
+        )
+        ERR_NOT_AUTHORIZED
+    )
+)
+
 (define-read-only (get-user-info (user principal))
     (map-get? users user)
 )
@@ -361,6 +494,52 @@
     (var-get contract-owner)
 )
 
+(define-read-only (get-badge-info (badge-id uint))
+    (map-get? badges badge-id)
+)
+
+(define-read-only (get-user-badge-status
+        (user principal)
+        (badge-id uint)
+    )
+    (map-get? user-badges {
+        user: user,
+        badge-id: badge-id,
+    })
+)
+
+(define-read-only (get-badge-stats)
+    {
+        next-badge-id: (var-get next-badge-id),
+        total-badges-earned: (var-get total-badges-earned),
+    }
+)
+
+(define-read-only (can-claim-badge
+        (user principal)
+        (badge-id uint)
+    )
+    (let (
+            (badge-info (map-get? badges badge-id))
+            (user-badge-key {
+                user: user,
+                badge-id: badge-id,
+            })
+            (already-earned (map-get? user-badges user-badge-key))
+        )
+        (match badge-info
+            badge-data (and
+                (get active badge-data)
+                (is-none already-earned)
+                (check-user-milestone user (get milestone-type badge-data)
+                    (get milestone-value badge-data)
+                )
+            )
+            false
+        )
+    )
+)
+
 (begin
     (try! (init-owner))
     (try! (add-waste-type "plastic" u2))
@@ -373,4 +552,11 @@
     (try! (add-location "beach"))
     (try! (add-location "school"))
     (try! (add-location "office"))
+    (try! (create-badge "Beginner" "Complete your first 5 reports" "reports" u5 u50))
+    (try! (create-badge "Intermediate" "Complete 20 waste reports" "reports" u20 u200))
+    (try! (create-badge "Expert" "Complete 50 waste reports" "reports" u50 u500))
+    (try! (create-badge "Reward Hunter" "Earn 1000 tokens" "rewards" u1000 u100))
+    (try! (create-badge "Eco Warrior" "Reach reputation score of 100" "reputation" u100
+        u1000
+    ))
 )
